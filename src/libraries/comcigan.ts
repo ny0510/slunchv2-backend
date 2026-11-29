@@ -1,18 +1,9 @@
-import { decode, encode } from 'iconv-lite';
+import { createDecipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 const BASE_URL = 'http://comci.net:4082';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
-
-const REGEXES = {
-  mainRoute: /(?<=\.\/)\d+(?=\?\d+l)/,
-  searchRoute: /(?<=\?)\d+(?=l)/,
-  timetableRoute: /(?<=')\d+(?=_')/,
-  teacherCode: [/(?<=성명=자료\.자료)\d+/, /(?<=Q성명\(자료\.자료)\d+/],
-  originalCode: /(?<=원자료=Q자료\(자료\.자료)\d+/,
-  dayCode: /(?<=일일자료=Q자료\(자료\.자료)\d+/,
-  subjectCode: /(?<=자료\.자료)\d+(?=\[sb\])/,
-  whiteSpace: /\0+$/,
-};
+/** The bootstrap page rotates its token, routes, keys and field names; re-read it at least this often. */
+const SESSION_TTL_MS = 10 * 60 * 1000;
 
 export enum Weekday {
   Monday = 1,
@@ -23,7 +14,6 @@ export enum Weekday {
 }
 
 export interface Region {
-  code: number;
   name: string;
 }
 
@@ -41,18 +31,26 @@ export type Timetable = {
 
 type TimetableResult = Timetable | Timetable[] | Timetable[][] | Timetable[][][] | Timetable[][][][];
 
-interface ComciganData {
-  mainRoute: string;
-  searchRoute: string;
-  timetableRoute: string;
-  teacherCode: string;
-  originalCode: string;
-  dayCode: string;
-  subjectCode: string;
-}
-
-type RawTimetable = number[][][][];
+type RawCell = number | string | undefined;
+type RawTimetable = RawCell[][][][];
 type ParsedResponse = Record<string, unknown>;
+
+/** Everything read from one load of comcigan's `/st` page. All of it rotates between loads. */
+export interface Session {
+  token: string;
+  cookie: string;
+  /** Path of the single POST endpoint used for both search and timetable requests. */
+  endpoint: string;
+  /** Suffix appended to every request payload. */
+  suffix: string;
+  searchPrefix: string;
+  timetablePrefix: string;
+  aesKey: Buffer;
+  xorKey: number[];
+  /** `entry[0] / schoolIndexDivisor + 2` is the index of the school code in a search result entry. */
+  schoolIndexDivisor: number;
+  fields: { teachers: string; subjects: string; original: string; daily: string };
+}
 
 export class School {
   code: number;
@@ -94,92 +92,62 @@ export class School {
   }
 }
 
-class DataManager {
-  private data: ComciganData | null = null;
-  private lastFetchDate = 0;
+class SessionManager {
+  private session: Session | null = null;
+  private fetchedAt = 0;
+  private pending: Promise<Session> | null = null;
 
-  async getData(): Promise<ComciganData> {
-    if (this.data && this.lastFetchDate === new Date().getDate()) return this.data;
+  async get(refresh = false): Promise<Session> {
+    if (!refresh && this.session && Date.now() - this.fetchedAt < SESSION_TTL_MS) return this.session;
+    this.pending ??= loadSession()
+      .then((session) => {
+        this.session = session;
+        this.fetchedAt = Date.now();
+        return session;
+      })
+      .finally(() => {
+        this.pending = null;
+      });
+    return this.pending;
+  }
 
-    const bootstrap = await fetchBootstrapText('/st');
-    const data = {
-      mainRoute: matchRequired(bootstrap, REGEXES.mainRoute, 'Failed to fetch main route'),
-      searchRoute: matchRequired(bootstrap, REGEXES.searchRoute, 'Failed to fetch search route'),
-      timetableRoute: matchRequired(bootstrap, REGEXES.timetableRoute, 'Failed to fetch timetable route'),
-      teacherCode: matchAnyRequired(bootstrap, REGEXES.teacherCode, 'Failed to fetch teacher code'),
-      originalCode: matchRequired(bootstrap, REGEXES.originalCode, 'Failed to fetch original code'),
-      dayCode: matchRequired(bootstrap, REGEXES.dayCode, 'Failed to fetch day code'),
-      subjectCode: matchRequired(bootstrap, REGEXES.subjectCode, 'Failed to fetch subject code'),
-    };
-
-    this.lastFetchDate = new Date().getDate();
-    this.data = data;
-    return data;
+  /** Runs `fn` with the current session; on failure, reloads the page once and retries. */
+  async run<T>(fn: (session: Session) => Promise<T>): Promise<T> {
+    try {
+      return await fn(await this.get());
+    } catch {
+      return fn(await this.get(true));
+    }
   }
 }
 
 export default class Comcigan {
-  private readonly dataManager = new DataManager();
+  private readonly sessions = new SessionManager();
 
   async searchSchools(schoolName: string): Promise<School[]> {
-    const { mainRoute, searchRoute } = await this.dataManager.getData();
-    const res = await fetchText(`/${mainRoute}?${searchRoute}l${encodeEUCKR(schoolName)}`);
-    const { 학교검색: data } = parseResponse<{ 학교검색: [number, string, string, number][] }>(res);
+    const entries = await this.sessions.run(async (session) => {
+      const payload = `${session.searchPrefix}l${encodeURIComponent(schoolName)}_${session.suffix}`;
+      const text = await post(session, encodeURIComponent(toBase64(payload)));
+      const { 학교검색: data } = JSON.parse(text) as { 학교검색: unknown[][] };
+      if (!Array.isArray(data)) throw new Error('comcigan: unexpected search response');
+      return data.map((entry) => parseSchoolEntry(entry, session));
+    });
 
-    return data.map(([regionCode, regionName, name, schoolCode]) =>
-      new School(this, {
-        code: schoolCode,
-        name,
-        region: { code: regionCode, name: regionName },
-      })
-    );
+    return entries.map((data) => new School(this, data));
   }
 
   private async getRawTimetable(schoolCode: number, nextweek = false): Promise<Timetable[][][][]> {
-    const { mainRoute, timetableRoute, teacherCode, originalCode, dayCode, subjectCode } = await this.dataManager.getData();
     const week = nextweek ? 2 : 1;
-    const res = await fetchText(`/${mainRoute}_T?${encodeBase64(`${timetableRoute}_${schoolCode}_0_${week}`)}`);
-    const data = parseResponse<ParsedResponse>(res);
+    const { data, session } = await this.sessions.run(async (session) => {
+      const text = await post(session, toBase64(`${session.timetablePrefix}${schoolCode}_0_${week}_${session.suffix}`));
+      const end = text.lastIndexOf('}');
+      if (end < 0) throw new Error('comcigan: unexpected timetable response');
+      const data = JSON.parse(text.slice(0, end + 1)) as ParsedResponse;
+      if (!Array.isArray(data[session.fields.daily])) throw new Error('comcigan: timetable fields not found');
+      return { data, session };
+    });
 
-    const teachers = data[`자료${teacherCode}`] as string[];
-    const teachersLen = Math.floor(Math.log10(teachers.length - 1)) + 1;
-    const subjects = data[`자료${subjectCode}`] as string[];
-    const original = data[`자료${originalCode}`] as RawTimetable;
-    const now = data[`자료${dayCode}`] as RawTimetable;
-
-    const getSubject = (code?: number) => {
-      if (!code) return '없음';
-
-      const subject = subjects[(code / 10 ** (teachersLen + 1)) | 0];
-      return typeof subject === 'string' ? subject : '없음';
-    };
-    const getTeacher = (code?: number) => {
-      if (!code) return '없음';
-
-      const teacher = teachers[code % 10 ** teachersLen];
-      return typeof teacher === 'string' ? teacher : '없음';
-    };
-
-    return mergeMap(now.slice(1), original.slice(1), (gNow, gOrigin) =>
-      mergeMap(gNow.slice(1), gOrigin.slice(1), (cNow, cOrigin) =>
-        mergeMap(cNow.slice(1), cOrigin.slice(1), (dNow, dOrigin) =>
-          mergeMap(dNow.slice(1), dOrigin.slice(1), (pNow, pOrigin) => {
-            const changed = pNow !== pOrigin;
-            const subject = getSubject(pNow);
-            const teacher = getTeacher(pNow);
-
-            if (!changed) return { subject, teacher, changed };
-            return {
-              subject,
-              teacher,
-              changed,
-              originalSubject: getSubject(pOrigin),
-              originalTeacher: getTeacher(pOrigin),
-            };
-          })
-        )
-      )
-    );
+    return buildTimetable(data, session);
   }
 
   async getTimetable(schoolCode: number): Promise<Timetable[][][][]>;
@@ -203,45 +171,219 @@ export default class Comcigan {
   }
 }
 
-async function fetchText(path: string): Promise<string> {
-  const response = await request(path);
-  return response.text();
+// ---------- bootstrap page ----------
+
+async function loadSession(): Promise<Session> {
+  const response = await fetch(new URL('/st', BASE_URL), { headers: { 'User-Agent': USER_AGENT } });
+  if (!response.ok) throw new Error(`comcigan: bootstrap page returned ${response.status}`);
+  const html = new TextDecoder('euc-kr').decode(await response.arrayBuffer());
+  const cookie = (response.headers.get('set-cookie') ?? '').split(';')[0];
+  return extractSession(html, cookie);
 }
 
-async function fetchBootstrapText(path: string): Promise<string> {
-  const response = await request(path);
-  return decode(Buffer.from(await response.arrayBuffer()), 'euc-kr');
+/** Reads the request parameters, keys and field names out of the `/st` page. */
+export function extractSession(html: string, cookie = ''): Session {
+  const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).join('\n');
+  const js = deobfuscate(scripts);
+
+  const token = required(/__HourRequestToken\s*=\s*'([0-9A-Fa-f]+)'/.exec(html), 'request token')[1];
+  const search = required(/var s7='(\d+)l'\+encodeURIComponent\(sc\);\s*return \$\.ajax\(\{\s*url:'\.\/(\d+)'[\s\S]*?btoa\(s7\+'_(\d+)'\)/.exec(js), 'search request');
+  const timetable = required(
+    /\(sc, ?sc2, ?da1, ?r, ?success\) ?\{\s*var s7=sc\+sc2,s8=s7\+'_'\+da1;\s*return \$\.ajax\(\{\s*url:'\.\/(\d+)'[\s\S]*?btoa\(s8\+'_'\+r\+'_(\d+)'\)/.exec(js),
+    'timetable request'
+  );
+  if (timetable[1] !== search[2] || timetable[2] !== search[3]) throw new Error('comcigan: search and timetable requests disagree');
+  const timetablePrefix = required(/\('(\d+_)',\s*storage\.sc,/.exec(js), 'timetable prefix')[1];
+
+  const keyParts = required(/\(\['([0-9a-f]{16})','([0-9a-f]{16})','([0-9a-f]{16})','([0-9a-f]{16})'\]\)/.exec(js), 'AES key').slice(1);
+  const keyOrder = required(/return a\[(\d)\]\+a\[(\d)\]\+a\[(\d)\]\+a\[(\d)\]/.exec(js), 'AES key order').slice(1).map(Number);
+  const xorKey = required(/String\.fromCharCode\(([\d,]+)\);\s*var \w+=atob\(data\)/.exec(js), 'string key')[1].split(',').map(Number);
+  const schoolIndexDivisor = Number(required(/var k=(\d+);var r=Math\.floor\(data\[i\]\[0\]\/k\)\+2;/.exec(js), 'school index divisor')[1]);
+
+  // Field names come from the class timetable renderer:
+  //   A=f(자료.X[학년][반][요일][교시]); B=f(자료.Y[학년][반][요일][교시]); ... g(B,A,자료.변경알림)
+  // where B is the current (daily) cell and A the original one.
+  const cellVars = new Map([...js.matchAll(/(\w+)=\w+\(자료\.(\w+)\[학년\]\[반\]\[요일\]\[교시\]\)/g)].map((m) => [m[1], m[2]]));
+  const [dailyVar, originalVar] = required(/\w+\((\w+),(\w+),자료\.변경알림\)/.exec(js), 'cell split call').slice(1);
+  const fields = {
+    teachers: required(/성명=\w+\(자료\.(\w+)\[th\]\)/.exec(js), 'teacher field')[1],
+    subjects: required(/과목명=\w+\(자료\.(\w+)\[sb\]\)/.exec(js), 'subject field')[1],
+    daily: required(cellVars.get(dailyVar), 'daily field'),
+    original: required(cellVars.get(originalVar), 'original field'),
+  };
+
+  return {
+    token,
+    cookie,
+    endpoint: search[2],
+    suffix: search[3],
+    searchPrefix: search[1],
+    timetablePrefix,
+    aesKey: Buffer.from(keyOrder.map((i) => keyParts[i]).join(''), 'hex'),
+    xorKey,
+    schoolIndexDivisor,
+    fields,
+  };
 }
 
-function request(path: string): Promise<Response> {
-  return fetch(new URL(path, BASE_URL), {
-    headers: { 'User-Agent': USER_AGENT },
-  });
-}
+// The page's scripts are wrapped in one or more layers of
+//   (function(a,k){ ...String.fromCharCode(parseInt(hex,16)^((k+(j/4)*M)&255))...; (0,eval)(s); })([[plain, chunk], ...], K);
+const LAYER_START = /(?:\/\*[^*]*\*\/\s*)?\(function\(a,k\)\{var s='',i,j,b;[\s\S]*?\^\(\(k\+\(j\/4\)\*(\d+)\)&255\)[\s\S]*?\(0,eval\)\(s\);\}\)\(/g;
+const LAYER_END = /\]\],(\d+)\);?/g;
 
-function matchRequired(input: string, regex: RegExp, message: string): string {
-  const match = regex.exec(input);
-  if (!match) throw new Error(message);
-  return match[0];
-}
+export function deobfuscate(source: string): string {
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    LAYER_START.lastIndex = pos;
+    const start = LAYER_START.exec(source);
+    if (!start) return out + source.slice(pos);
+    out += source.slice(pos, start.index);
 
-function matchAnyRequired(input: string, regexes: RegExp[], message: string): string {
-  for (const regex of regexes) {
-    const match = regex.exec(input);
-    if (match) return match[0];
+    const rest = source.slice(start.index + start[0].length);
+    let chunks: [number, string][] | null = null;
+    let seed = 0;
+    let consumed = 0;
+    LAYER_END.lastIndex = 0;
+    for (let end = LAYER_END.exec(rest); end; end = LAYER_END.exec(rest)) {
+      try {
+        chunks = JSON.parse(rest.slice(0, end.index + 2));
+        seed = Number(end[1]);
+        consumed = end.index + end[0].length;
+        break;
+      } catch {
+        // `]],N)` inside a string literal; keep looking.
+      }
+    }
+    if (!chunks) throw new Error('comcigan: could not read an obfuscated script');
+
+    out += deobfuscate(decodeLayer(chunks, seed, Number(start[1])));
+    pos = start.index + start[0].length + consumed;
   }
-  throw new Error(message);
 }
 
-function parseResponse<T>(str: string): T {
-  return JSON.parse(str.replace(REGEXES.whiteSpace, ''));
+function decodeLayer(chunks: [number, string][], seed: number, step: number): string {
+  let s = '';
+  for (const [plain, chunk] of chunks) {
+    if (plain) {
+      s += chunk;
+      continue;
+    }
+    for (let j = 0; j < chunk.length; j += 4) s += String.fromCharCode(parseInt(chunk.slice(j, j + 4), 16) ^ ((seed + (j / 4) * step) & 255));
+  }
+  return s;
 }
 
-function encodeEUCKR(str: string): string {
-  return [...encode(str, 'euc-kr')].map((v) => `%${v.toString(16)}`).join('');
+// ---------- requests and responses ----------
+
+async function post(session: Session, body: string): Promise<string> {
+  const response = await fetch(new URL(`/${session.endpoint}`, BASE_URL), {
+    method: 'POST',
+    headers: {
+      'User-Agent': USER_AGENT,
+      'Content-Type': 'text/plain; charset=UTF-8',
+      'X-Hour-Token': session.token,
+      Referer: `${BASE_URL}/st`,
+      ...(session.cookie ? { Cookie: session.cookie } : {}),
+    },
+    body,
+  });
+  if (!response.ok) throw new Error(`comcigan: request returned ${response.status}`);
+  return decryptPayload(await response.text(), session.aesKey);
 }
 
-function encodeBase64(str: string): string {
+/** Decrypts `<prefix>:<iv>:<ciphertext>:<hmac>` (base64, or hex for the `enc1` prefix) after checking its HMAC. */
+export function decryptPayload(payload: string, key: Buffer): string {
+  const parts = payload.replace(/\0+$/, '').split(':');
+  if (parts.length !== 4) throw new Error('comcigan: response is not encrypted data');
+  const encoding = parts[0] === 'enc1' ? 'hex' : 'base64';
+  const [iv, ciphertext, tag] = parts.slice(1).map((p) => Buffer.from(p, encoding));
+  if (iv.length !== 16 || tag.length !== 32 || ciphertext.length === 0 || ciphertext.length % 16 !== 0) throw new Error('comcigan: invalid encrypted data size');
+
+  const expected = createHmac('sha256', createHash('sha256').update(key).digest()).update(parts.slice(0, 3).join(':')).digest();
+  if (!timingSafeEqual(expected, tag)) throw new Error('comcigan: response authentication failed');
+
+  const decipher = createDecipheriv(`aes-${key.length * 8}-cbc`, key, iv);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()])
+    .toString('utf8')
+    .replace(/\0+$/, '');
+}
+
+/** Decodes a base64 string XOR-ed with the page's string key, as EUC-KR. */
+export function decodeString(value: unknown, xorKey: number[]): string {
+  if (typeof value !== 'string' || value === '') return '';
+  const bytes = Buffer.from(value, 'base64');
+  for (let i = 0; i < bytes.length; i++) bytes[i] ^= xorKey[i % xorKey.length];
+  return new TextDecoder('euc-kr').decode(bytes);
+}
+
+function parseSchoolEntry(entry: unknown[], session: Session): SchoolData {
+  const region = { name: decodeString(entry[1], session.xorKey) };
+  const name = decodeString(entry[2], session.xorKey);
+  const index = Number(entry[0]);
+  // Entries with 0 are informational rows ("없으면 추가 검색하세요") without a school.
+  if (!index) return { code: 0, name, region };
+  return { code: Number(decodeString(entry[Math.floor(index / session.schoolIndexDivisor) + 2], session.xorKey)), name, region };
+}
+
+// ---------- timetable ----------
+
+/** A cell is `subject * 1000 + teacher`, optionally prefixed with `>` when the change flag is on. */
+export function parseCell(value: RawCell): { teacher: number; subject: number; marked: boolean } {
+  const raw = value === undefined || value === null ? '' : String(value);
+  const marked = raw.startsWith('>');
+  const code = Number(marked ? raw.slice(1) : raw) || 0;
+  return { teacher: code % 1000, subject: Math.floor(code / 1000), marked };
+}
+
+/** Teacher names are masked with `*`; the page drops a leading/trailing `*` the same way. */
+function teacherName(name: string): string {
+  if ((name.includes('*') && !name.startsWith('*') && !name.endsWith('*')) || (name.length === 2 && name[1] === '*')) return name;
+  return name.replace('*', '');
+}
+
+export function buildTimetable(data: ParsedResponse, session: Session): Timetable[][][][] {
+  const { xorKey, fields } = session;
+  const teachers = (data[fields.teachers] as unknown[]).map((v) => teacherName(decodeString(v, xorKey)));
+  const subjects = (data[fields.subjects] as unknown[]).map((v) => decodeString(v, xorKey));
+  const original = data[fields.original] as RawTimetable;
+  const now = data[fields.daily] as RawTimetable;
+  const separator = typeof data.분리 === 'number' ? data.분리 : 100;
+  const changeFlag = data.변경알림 === 1;
+
+  const describe = (value: RawCell) => {
+    const { teacher, subject } = parseCell(value);
+    if (!teacher) return { subject: '없음', teacher: '없음' };
+    return { subject: subjects[subject % separator] || '없음', teacher: teachers[teacher] || '없음' };
+  };
+
+  // Index 0 of every level holds a count, not data.
+  const items = <T>(level: unknown): T[] => (Array.isArray(level) ? level.slice(1) : []);
+
+  return mergeMap(items<unknown>(now), items<unknown>(original), (gNow, gOrigin) =>
+    mergeMap(items<unknown>(gNow), items<unknown>(gOrigin), (cNow, cOrigin) =>
+      mergeMap(items<unknown>(cNow), items<unknown>(cOrigin), (dNow, dOrigin) =>
+        mergeMap(items<RawCell>(dNow), items<RawCell>(dOrigin), (pNow, pOrigin) => {
+          const changed = changeFlag ? parseCell(pNow).marked : String(pNow ?? '') !== String(pOrigin ?? '');
+          const { subject, teacher } = describe(pNow);
+
+          if (!changed) return { subject, teacher, changed };
+          const before = describe(pOrigin);
+          return { subject, teacher, changed, originalSubject: before.subject, originalTeacher: before.teacher };
+        })
+      )
+    )
+  );
+}
+
+// ---------- helpers ----------
+
+function required<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) throw new Error(`comcigan: could not find the ${what} in the bootstrap page`);
+  return value;
+}
+
+function toBase64(str: string): string {
   return Buffer.from(str).toString('base64');
 }
 
