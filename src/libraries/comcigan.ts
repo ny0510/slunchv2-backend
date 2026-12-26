@@ -123,11 +123,11 @@ class SessionManager {
   }
 }
 
-/** Timeouts and deterministic response errors should surface immediately instead of reloading and retrying. */
+/** Timeouts should surface immediately instead of reloading and retrying; other failures may be a stale session. */
 function isNonRetryableError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
-  const { name, message } = error as { name?: unknown; message?: unknown };
-  return name === 'TimeoutError' || name === 'AbortError' || message === 'comcigan: timetable fields not found';
+  const { name } = error as { name?: unknown };
+  return name === 'TimeoutError' || name === 'AbortError';
 }
 
 export default class Comcigan {

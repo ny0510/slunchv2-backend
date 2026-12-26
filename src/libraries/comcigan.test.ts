@@ -138,7 +138,7 @@ describe('comcigan retries', () => {
     }
   });
 
-  it('does not reload and retry when timetable fields are missing', async () => {
+  it('retries once when timetable fields are missing so a rotated bootstrap page can recover', async () => {
     const originalFetch = globalThis.fetch;
     let calls = 0;
     globalThis.fetch = (async (input: string | URL | Request) => {
@@ -149,7 +149,7 @@ describe('comcigan retries', () => {
     try {
       const client = new Comcigan();
       await expect(client.getTimetable(41896)).rejects.toThrow('comcigan: timetable fields not found');
-      expect(calls).toBe(2);
+      expect(calls).toBe(4);
     } finally {
       globalThis.fetch = originalFetch;
     }
