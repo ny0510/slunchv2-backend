@@ -7,7 +7,7 @@ import { validateRequired } from '../utils/validation';
 import { throwUnauthorized } from '../utils/errors';
 import type { Notification } from '../types';
 
-const collection = db.openDB({ name: DB_COLLECTIONS.NOTIFICATIONS, cache: true });
+const collection = db.openDB<Notification, string>({ name: DB_COLLECTIONS.NOTIFICATIONS, cache: true });
 const password = process.env.ADMIN_KEY;
 if (password === undefined) {
   throw new Error('ADMIN_KEY is not defined');
@@ -18,7 +18,8 @@ const app = new Elysia({ prefix: '/notifications', tags: ['공지'] })
   .get(
     '/',
     async () => {
-      const notifications: Notification[] = await collection.getMany(collection.getKeys().asArray);
+      const keys = await collection.getKeys().asArray;
+      const notifications = (await collection.getMany(keys)).filter((notification): notification is Notification => notification !== undefined);
       notifications.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       return notifications;
     },
