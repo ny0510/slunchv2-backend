@@ -116,10 +116,18 @@ class SessionManager {
   async run<T>(fn: (session: Session) => Promise<T>): Promise<T> {
     try {
       return await fn(await this.get());
-    } catch {
+    } catch (error) {
+      if (isNonRetryableError(error)) throw error;
       return fn(await this.get(true));
     }
   }
+}
+
+/** Timeouts and deterministic response errors should surface immediately instead of reloading and retrying. */
+function isNonRetryableError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  return name === 'TimeoutError' || name === 'AbortError' || message === 'comcigan: timetable fields not found';
 }
 
 export default class Comcigan {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
-import { buildTimetable, decodeString, decryptPayload, deobfuscate, extractSession, parseCell } from './comcigan';
+import Comcigan, { buildTimetable, decodeString, decryptPayload, deobfuscate, extractSession, parseCell } from './comcigan';
 
 // Offline tests for comcigan's protocol (bootstrap page as of 2026-11): a synthetic page and payloads built
 // the same way the site builds them, so the parser can be checked without the live service.
@@ -115,5 +115,43 @@ describe('comcigan protocol', () => {
       { subject: 'KOR', teacher: 'Kim', changed: true, originalSubject: 'MATH', originalTeacher: 'Lee' },
       { subject: '없음', teacher: '없음', changed: false },
     ]);
+  });
+});
+
+describe('comcigan retries', () => {
+  it('does not reload and retry a timed-out request', async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls++;
+      if (String(input).endsWith('/st')) return new Response(PAGE, { headers: { 'set-cookie': 'HourSession4082S=abc' } });
+      const error = new Error('timed out');
+      error.name = 'TimeoutError';
+      throw error;
+    }) as unknown as typeof fetch;
+    try {
+      const client = new Comcigan();
+      await expect(client.getTimetable(41896)).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(calls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not reload and retry when timetable fields are missing', async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls++;
+      if (String(input).endsWith('/st')) return new Response(PAGE, { headers: { 'set-cookie': 'HourSession4082S=abc' } });
+      return new Response(encrypt('{}'));
+    }) as unknown as typeof fetch;
+    try {
+      const client = new Comcigan();
+      await expect(client.getTimetable(41896)).rejects.toThrow('comcigan: timetable fields not found');
+      expect(calls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
