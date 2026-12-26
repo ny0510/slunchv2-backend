@@ -42,13 +42,17 @@ const INNER = [
   `function EI28(data) {        if(data==undefined || data==='') return '';        var a1=String.fromCharCode(${XOR_KEY.join(',')});        var a2=atob(data);}`,
   `var key=CryptoJS.enc.Hex.parse((function(a){return a[2]+a[1]+a[3]+a[0];})(['${KEY_PARTS.join("','")}']));`,
 ].join('');
-const OUTER = [
-  `function sc_disp(sc){var k=6436;var r=Math.floor(data[i][0]/k)+2;KnC4('36228_',sc,1,'0');}`,
-  `function FHL728(자료,학년,반){Js9m=Ih67(자료.ZQJ629[학년][반][요일][교시]);L18I=Ih67(자료.WQG871[학년][반][요일][교시]);var ma=baSplit(L18I,Js9m,자료.변경알림);성명=v7qt(자료.FPR617[th]);과목명=W0jn(자료.MSV398[sb]);}`,
-  obfuscate(INNER, 77, 'hour-ajax-obfuscated-v1'),
-  `KnC4('36228_',storage.sc,1,'1');`,
-].join('');
-const PAGE = `<html><script>window.__HourRequestToken='1F8765EDEB5C';</script><script></script><script>${obfuscate(OUTER, 191)}</script></html>`;
+function makePage(fields: { original: string; daily: string; teachers: string; subjects: string }): string {
+  const outer = [
+    `function sc_disp(sc){var k=6436;var r=Math.floor(data[i][0]/k)+2;KnC4('36228_',sc,1,'0');}`,
+    `function FHL728(자료,학년,반){Js9m=Ih67(자료.${fields.original}[학년][반][요일][교시]);L18I=Ih67(자료.${fields.daily}[학년][반][요일][교시]);var ma=baSplit(L18I,Js9m,자료.변경알림);성명=v7qt(자료.${fields.teachers}[th]);과목명=W0jn(자료.${fields.subjects}[sb]);}`,
+    obfuscate(INNER, 77, 'hour-ajax-obfuscated-v1'),
+    `KnC4('36228_',storage.sc,1,'1');`,
+  ].join('');
+  return `<html><script>window.__HourRequestToken='1F8765EDEB5C';</script><script></script><script>${obfuscate(outer, 191)}</script></html>`;
+}
+
+const PAGE = makePage({ original: 'ZQJ629', daily: 'WQG871', teachers: 'FPR617', subjects: 'MSV398' });
 
 describe('comcigan protocol', () => {
   it('deobfuscates nested layers', () => {
@@ -140,16 +144,31 @@ describe('comcigan retries', () => {
 
   it('retries once when timetable fields are missing so a rotated bootstrap page can recover', async () => {
     const originalFetch = globalThis.fetch;
+    const rotatedPage = makePage({ original: 'ORIG777', daily: 'DAILY888', teachers: 'TEAC999', subjects: 'SUBJ555' });
+    const rotatedData = {
+      분리: 1000,
+      변경알림: 1,
+      TEAC999: ['', encodeString('Kim')],
+      SUBJ555: [2, encodeString('KOR')],
+      ORIG777: [1, [1, [5, [1, 0]]]],
+      DAILY888: [1, [1, [5, [1, 1001]]]],
+    };
     let calls = 0;
+    let timetableRequests = 0;
     globalThis.fetch = (async (input: string | URL | Request) => {
       calls++;
-      if (String(input).endsWith('/st')) return new Response(PAGE, { headers: { 'set-cookie': 'HourSession4082S=abc' } });
-      return new Response(encrypt('{}'));
+      if (String(input).endsWith('/st')) {
+        return new Response(calls === 1 ? PAGE : rotatedPage, { headers: { 'set-cookie': 'HourSession4082S=abc' } });
+      }
+      timetableRequests++;
+      return new Response(encrypt(timetableRequests === 1 ? '{}' : JSON.stringify(rotatedData)));
     }) as unknown as typeof fetch;
     try {
       const client = new Comcigan();
-      await expect(client.getTimetable(41896)).rejects.toThrow('comcigan: timetable fields not found');
+      const timetable = await client.getTimetable(41896);
       expect(calls).toBe(4);
+      expect(timetableRequests).toBe(2);
+      expect(timetable[0][0][0][0]).toMatchObject({ subject: 'KOR', teacher: 'Kim' });
     } finally {
       globalThis.fetch = originalFetch;
     }
