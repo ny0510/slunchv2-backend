@@ -14,8 +14,8 @@ async function migrate() {
   console.log('🚀 FCM 구독 마이그레이션 시작...\n');
 
   // Open collections
-  const oldCollection = db.openDB({ name: DB_COLLECTIONS.FCM });
-  const mealCollection = db.openDB({ name: DB_COLLECTIONS.FCM_MEAL });
+  const oldCollection = db.openDB<FcmSubscription, string>({ name: DB_COLLECTIONS.FCM });
+  const mealCollection = db.openDB<MealSubscription, string>({ name: DB_COLLECTIONS.FCM_MEAL });
 
   // Count existing subscriptions
   const keys = Array.from(oldCollection.getKeys());
@@ -34,8 +34,7 @@ async function migrate() {
 
   // Migrate each subscription
   for (const key of keys) {
-    if (key === null) continue;
-    const token = key.toString();
+    const token = key;
 
     try {
       // Get old subscription
@@ -99,9 +98,8 @@ async function migrate() {
     console.log('\n📋 마이그레이션된 데이터 샘플 (최대 3개):');
     let sampleCount = 0;
     for (const key of mealCollection.getKeys()) {
-      if (key === null) continue;
       if (sampleCount >= 3) break;
-      const subscription = mealCollection.get(key.toString()) as MealSubscription;
+      const subscription = mealCollection.get(key) as MealSubscription;
       console.log(`  - Token: ${subscription.token.substring(0, 20)}...`);
       console.log(`    Time: ${subscription.time}, School: ${subscription.schoolCode}, Region: ${subscription.regionCode}`);
       sampleCount++;

@@ -14,9 +14,9 @@ const app = initializeApp({
   credential: cert('serviceAccountKey.json'),
 });
 
-const mealCollection = db.openDB({ name: DB_COLLECTIONS.FCM_MEAL });
-const timetableCollection = db.openDB({ name: DB_COLLECTIONS.FCM_TIMETABLE });
-const keywordCollection = db.openDB({ name: DB_COLLECTIONS.FCM_KEYWORD });
+const mealCollection = db.openDB<MealSubscription, string>({ name: DB_COLLECTIONS.FCM_MEAL });
+const timetableCollection = db.openDB<TimetableSubscription, string>({ name: DB_COLLECTIONS.FCM_TIMETABLE });
+const keywordCollection = db.openDB<KeywordSubscription, string>({ name: DB_COLLECTIONS.FCM_KEYWORD });
 const comcigan = new Comcigan();
 
 export const sendFcm = cron({
@@ -43,8 +43,7 @@ export const sendFcm = cron({
 
 async function sendMealNotifications(currentTime: string, today: string) {
   for (const v of mealCollection.getKeys()) {
-    if (v === null) continue;
-    const subscription = mealCollection.get(v.toString()) as MealSubscription;
+    const subscription = mealCollection.get(v) as MealSubscription;
     const { token, time, schoolCode, regionCode } = subscription;
 
     if (time === currentTime) {
@@ -77,8 +76,7 @@ async function sendKeywordNotifications(today: string) {
 
   // Get all keyword subscriptions
   for (const v of keywordCollection.getKeys()) {
-    if (v === null) continue;
-    const subscription = keywordCollection.get(v.toString()) as KeywordSubscription;
+    const subscription = keywordCollection.get(v) as KeywordSubscription;
     const { token, keywords, time, schoolCode, regionCode } = subscription;
 
     // Only send at the configured time
@@ -131,8 +129,7 @@ async function sendTimetableNotifications(currentTime: string) {
   // dayOfWeek is now 1-5 (Monday to Friday), which matches Comcigan's Weekday type
 
   for (const v of timetableCollection.getKeys()) {
-    if (v === null) continue;
-    const subscription = timetableCollection.get(v.toString()) as TimetableSubscription;
+    const subscription = timetableCollection.get(v) as TimetableSubscription;
     const { token, time, schoolCode, grade, class: classNum } = subscription;
 
     if (time === currentTime) {
